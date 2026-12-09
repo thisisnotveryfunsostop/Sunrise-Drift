@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Poly City Heist</title>
+<style>
+body { margin: 0; overflow: hidden; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; user-select: none; }
+#game-ui { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+
+/* HUD Elements */
+#hud-top-right { position: absolute; top: 20px; right: 20px; text-align: right; display: flex; flex-direction: column; gap: 10px; }
+.stat-box { background: rgba(0,0,0,0.7); color: white; padding: 10px 15px; border-radius: 8px; border-left: 5px solid #fff; font-weight: bold; font-size: 18px; }
+.stat-money { border-color: #2ecc71; }
+.stat-health { border-color: #e74c3c; }
+.stat-wanted { border-color: #f1c40f; display: flex; align-items: center; justify-content: flex-end; }
+.star { color: #333; font-size: 20px; margin-left: 2px; }
+.star.active { color: #f1c40f; text-shadow: 0 0 5px orange; }
+
+/* Minimap */
+#minimap-container { position: absolute; bottom: 20px; left: 20px; width: 180px; height: 180px; border: 3px solid rgba(255,255,255,0.5); border-radius: 50%; overflow: hidden; background: #222; box-shadow: 0 0 10px rgba(0,0,0,0.5); }
+#minimap { width: 100%; height: 100%; }
+
+/* Crosshair */
+#crosshair { position: absolute; top: 50%; left: 50%; width: 20px; height: 20px; transform: translate(-50%, -50%); pointer-events: none; opacity: 0.8; }
+.ch-line { background: white; position: absolute; }
+.ch-h { width: 100%; height: 2px; top: 9px; }
+.ch-v { height: 100%; width: 2px; left: 9px; }
+
+/* Messages */
+#mission-text { position: absolute; bottom: 100px; width: 100%; text-align: center; font-size: 24px; font-weight: 900; color: #fff; text-shadow: 2px 2px 0 #000; text-transform: uppercase; opacity: 0; transition: opacity 0.5s; }
+#controls-hint { position: absolute; top: 20px; left: 20px; color: rgba(255,255,255,0.7); font-size: 14px; background: rgba(0,0,0,0.5); padding: 10px; border-radius: 5px; }
+
+#interaction-prompt { position: absolute; top: 60%; width: 100%; text-align: center; color: white; font-weight: bold; font-size: 18px; text-shadow: 1px 1px 0 #000; display: none; }
+
+</style>
+<script src="https://cdn.jsdelivr.net/npm/three@0.159.0/build/three.min.js"></script>
+</head>
+<body>
+<!-- UI Layer -->
+<div id="game-ui">
+    <div id="controls-hint">
+        <b>WASD</b> Move/Drive<br>
+        <b>SPACE</b> Jump/Brake<br>
+        <b>SHIFT</b> Sprint<br>
+        <b>F</b> Enter/Exit Car<br>
+        <b>CLICK</b> Shoot<br>
+        <b>MOUSE</b> Look
+    </div>
+
+    <div id="hud-top-right">
+        <div class="stat-box stat-money" id="money-disp">$0</div>
+        <div class="stat-box stat-health" id="health-disp">HP: 100</div>
+        <div class="stat-box stat-wanted" id="wanted-disp">
+            <span class="star" id="star1">★</span>
+            <span class="star" id="star2">★</span>
+            <span class="star" id="star3">★</span>
+            <span class="star" id="star4">★</span>
+            <span class="star" id="star5">★</span>
+        </div>
+    </div>
+
+    <div id="mission-text">Mission Active</div>
+    <div id="interaction-prompt">Press [F] to Enter Vehicle</div>
+
+    <div id="crosshair">
+        <div class="ch-line ch-h"></div>
+        <div class="ch-line ch-v"></div>
+    </div>
+
+    <div id="minimap-container">
+        <canvas id="minimap" width="300" height="300"></canvas>
+    </div>
+</div>
+
+<script>
+// ===== Poly City Heist - paste this whole file into CodePen's JS pane =====
+// Requires Three.js added under Settings > JS > External Scripts (r159 or similar).
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const UP = new THREE.Vector3(0, 1, 0);
+
+const gameState = {
+    money: 0, health: 100, wantedLevel: 0,
+    isDriving: false, currentCar: null,
+    bullets: [], npcs: [], cars: [], buildings: [], mission: null
+};
+
+const keys = { w: false, a: false, s: false, d: false, space: false, f: false, shift: false };
+let cameraVertical = 0.5;
+
+const CITY_SIZE = 200;
+const BLOCK_SIZE = 20;
+const STREET_WIDTH = 10;
+
+let player;
+let sun;
+const PLAYER_SPEED = 0.2;
+const PLAYER_RUN_SPEED = 0.4;
+
+// Picks a point in the middle of a street (never inside a building).
+// rot is the heading that follows the street.
+function randomStreetPoint(limit = CITY_SIZE * 0.8) {
+    const cell = BLOCK_SIZE + STREET_WIDTH;
+    const k = Math.floor(Math.random() * 12) - 6;
+    const offset = k * cell + 5;
+    const along = (Math.random() * 2 - 1) * limit;
+    if (Math.random() < 0.5) {
+        return { x: offset, z: along, rot: Math.random() < 0.5 ? 0 : Math.PI };
+    }
+    return { x: along, z: offset, rot: Math.random() < 0.5 ? Math.PI / 2 : -Math.PI / 2 };
+}
+
+// --- 1. Initialization & World Generation ---
+
+function init() {
+    scene.background = new THREE.Color(0x87CEEB);
+    scene.fog = new THREE.Fog(0x87CEEB, 20, 150);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+
+    sun = new THREE.DirectionalLight(0xffffff, 2.0);
+    sun.position.set(100, 150, 50);
+    sun.castShadow = true;
+    sun.shadow.camera.left = -100;
+    sun.shadow.camera.right = 100;
+    sun.shadow.camera.top = 100;
+    sun.shadow.camera.bottom = -100;
+    sun.shadow.mapSize.width = 2048;
+    sun.shadow.mapSize.height = 2048;
+    scene.add(sun);
+    scene.add(sun.target);
+
+    const ground = new THREE.Mesh(
+        new THREE.PlaneGeometry(CITY_SIZE * 2.5, CITY_SIZE * 2.5),
+        new THREE.MeshStandardMaterial({ color: 0x333333 })
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    createCity();
+    createPlayer();
+    spawnCars(10);
+    spawnNPCs(20);
+    generateNewMission();
+
+    animate();
+}
+
+function createCity() {
+    const buildingGeo = new THREE.BoxGeometry(1, 1, 1);
+    const swGeo = new THREE.BoxGeometry(BLOCK_SIZE + 2, 0.2, BLOCK_SIZE + 2);
+    const swMat = new THREE.MeshStandardMaterial({ color: 0xbdc3c7 });
+
+    for (let x = -CITY_SIZE; x < CITY_SIZE; x += BLOCK_SIZE + STREET_WIDTH) {
+        for (let z = -CITY_SIZE; z < CITY_SIZE; z += BLOCK_SIZE + STREET_WIDTH) {
+            const height = Math.random() * 20 + 10;
+            const color = Math.random() > 0.8 ? 0x3498db : (Math.random() > 0.5 ? 0x95a5a6 : 0xecf0f1);
+
+            const building = new THREE.Mesh(buildingGeo, new THREE.MeshStandardMaterial({ color }));
+            building.position.set(x + BLOCK_SIZE / 2, height / 2, z + BLOCK_SIZE / 2);
+            building.scale.set(BLOCK_SIZE, height, BLOCK_SIZE);
+            building.castShadow = true;
+            building.receiveShadow = true;
+            building.collider = new THREE.Box3().setFromObject(building);
+            scene.add(building);
+            gameState.buildings.push(building);
+
+            const sw = new THREE.Mesh(swGeo, swMat);
+            sw.position.set(x + BLOCK_SIZE / 2, 0.1, z + BLOCK_SIZE / 2);
+            sw.receiveShadow = true;
+            scene.add(sw);
+        }
+    }
+}
+
+// --- 2. Player ---
+
+function createPlayer() {
+    const group = new THREE.Group();
+
+    const body = new THREE.Mesh(
+        new THREE.CapsuleGeometry(0.5, 1, 4, 8),
+        new THREE.MeshStandardMaterial({ color: 0xe74c3c })
+    );
+    body.position.y = 1;
+    body.castShadow = true;
+    group.add(body);
+
+    const head = new THREE.Mesh(
+        new THREE.BoxGeometry(0.4, 0.4, 0.4),
+        new THREE.MeshStandardMaterial({ color: 0xffccaa })
+    );
+    head.position.set(0, 1.8, 0);
+    group.add(head);
+
+    const gun = new THREE.Mesh(
+        new THREE.BoxGeometry(0.2, 0.2, 0.6),
+        new THREE.MeshStandardMaterial({ color: 0x000000 })
+    );
+    gun.position.set(0.4, 1.4, 0.4);
+    group.add(gun);
+
+    group.position.set(5, 0, 5); // middle of a street intersection
+    scene.add(group);
+
+    player = { mesh: group, velocity: new THREE.Vector3(), onGround: true, cooldown: 0 };
+}
+
+// --- 3. Vehicles ---
+
+function spawnCars(count) {
+    const carGeo = new THREE.BoxGeometry(2.2, 1, 4.5);
+    const roofGeo = new THREE.BoxGeometry(2, 0.8, 2.5);
+    const wheelGeo = new THREE.CylinderGeometry(0.4, 0.4, 0.2, 16);
+    wheelGeo.rotateZ(Math.PI / 2);
+    const wheelMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+
+    for (let i = 0; i < count; i++) {
+        const carGroup = new THREE.Group();
+        const color = Math.random() * 0xffffff;
+        const carMat = new THREE.MeshStandardMaterial({ color });
+
+        const body = new THREE.Mesh(carGeo, carMat);
+        body.position.y = 0.7;
+        body.castShadow = true;
+
+        const roof = new THREE.Mesh(roofGeo, carMat);
+        roof.position.set(0, 1.6, -0.5);
+        roof.castShadow = true;
+
+        const w1 = new THREE.Mesh(wheelGeo, wheelMat); w1.position.set(1.2, 0.4, 1.5);
+        const w2 = new THREE.Mesh(wheelGeo, wheelMat); w2.position.set(-1.2, 0.4, 1.5);
+        const w3 = new THREE.Mesh(wheelGeo, wheelMat); w3.position.set(1.2, 0.4, -1.5);
+        const w4 = new THREE.Mesh(wheelGeo, wheelMat); w4.position.set(-1.2, 0.4, -1.5);
+
+        carGroup.add(body, roof, w1, w2, w3, w4);
+
+        const p = randomStreetPoint();
+        carGroup.position.set(p.x, 0, p.z);
+        carGroup.rotation.y = p.rot;
+        scene.add(carGroup);
+
+        gameState.cars.push({ mesh: carGroup, velocity: 0, steering: 0, color });
+    }
+}
+
+// --- 4. NPCs ---
+
+function spawnNPCs(count) {
+    const geo = new THREE.BoxGeometry(0.6, 1.8, 0.6);
+
+    for (let i = 0; i < count; i++) {
+        const mat = new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff });
+        const npcMesh = new THREE.Mesh(geo, mat);
+
+        const p = randomStreetPoint();
+        npcMesh.position.set(p.x, 0.9, p.z);
+        npcMesh.castShadow = true;
+        scene.add(npcMesh);
+
+        gameState.npcs.push({
+            mesh: npcMesh,
+            state: 'walk', // walk, flee, dead
+            targetDir: new THREE.Vector3(Math.random() - 0.5, 0, Math.random() - 0.5).normalize(),
+            speed: 0.05 + Math.random() * 0.05,
+            baseSpeed: 0,
+            changeDirTimer: 0,
+            fleeTimer: 0
+        });
+        const npc = gameState.npcs[gameState.npcs.length - 1];
+        npc.baseSpeed = npc.speed;
+    }
+}
+
+// --- 5. Input ---
+
+document.addEventListener('keydown', (e) => {
+    if (e.repeat) return; // holding a key shouldn't re-trigger actions
+    const key = e.key.toLowerCase();
+
+    if (key === ' ') { keys.space = true; e.preventDefault(); }
+    else if (Object.prototype.hasOwnProperty.call(keys, key)) keys[key] = true;
+    if (e.key === 'Shift') keys.shift = true;
+
+    if (key === 'f' && player) {
+        if (gameState.isDriving) exitCar();
+        else tryEnterCar();
+    }
+});
+
+document.addEventListener('keyup', (e) => {
+    const key = e.key.toLowerCase();
+    if (key === ' ') keys.space = false;
+    else if (Object.prototype.hasOwnProperty.call(keys, key)) keys[key] = false;
+    if (e.key === 'Shift') keys.shift = false;
+});
+
+document.addEventListener('mousemove', (e) => {
+    if (!player || !player.mesh || gameState.isDriving) return;
+    const sensitivity = 0.002;
+    player.mesh.rotation.y -= e.movementX * sensitivity;
+    cameraVertical += e.movementY * 0.002;
+    cameraVertical = Math.max(0.1, Math.min(1.0, cameraVertical));
+});
+
+document.addEventListener('mousedown', () => {
+    if (!player || !player.mesh) return;
+    document.body.requestPointerLock();
+    shoot();
+});
+
+// --- 6. Game Logic ---
+
+function tryEnterCar() {
+    if (!player) return;
+    let closestCar = null;
+    let minDist = 5;
+
+    gameState.cars.forEach(car => {
+        const dist = player.mesh.position.distanceTo(car.mesh.position);
+        if (dist < minDist) { minDist = dist; closestCar = car; }
+    });
+
+    if (closestCar) {
+        gameState.isDriving = true;
+        gameState.currentCar = closestCar;
+        player.mesh.visible = false;
+        player.mesh.position.copy(closestCar.mesh.position);
+        player.mesh.rotation.y = closestCar.mesh.rotation.y;
+        document.getElementById('interaction-prompt').style.display = 'none';
+    }
+}
+
+function exitCar() {
+    const car = gameState.currentCar;
+    gameState.isDriving = false;
+    player.mesh.visible = true;
+
+    const exitOffset = new THREE.Vector3(3, 0, 0).applyAxisAngle(UP, car.mesh.rotation.y);
+    player.mesh.position.copy(car.mesh.position).add(exitOffset);
+    player.mesh.position.y = 0;
+    player.mesh.rotation.y = car.mesh.rotation.y;
+
+    car.velocity = 0;
+    gameState.currentCar = null;
+}
+
+function shoot() {
+    if (gameState.isDriving) return;
+
+    const bullet = new THREE.Mesh(
+        new THREE.SphereGeometry(0.1, 4, 4),
+        new THREE.MeshBasicMaterial({ color: 0xffff00 })
+    );
+
+    bullet.position.copy(player.mesh.position);
+    bullet.position.y += 1.4;
+
+    const dir = new THREE.Vector3(0, 0, 1).applyAxisAngle(UP, player.mesh.rotation.y);
+    bullet.userData = { velocity: dir.multiplyScalar(2), life: 60 };
+    scene.add(bullet);
+    gameState.bullets.push(bullet);
+
+    // Nearby NPCs run away from the player
+    gameState.npcs.forEach(npc => {
+        if (npc.state === 'dead') return;
+        if (player.mesh.position.distanceTo(npc.mesh.position) < 50) {
+            npc.state = 'flee';
+            npc.fleeTimer = 300;
+            npc.speed = 0.15;
+            npc.targetDir.copy(npc.mesh.position).sub(player.mesh.position);
+            npc.targetDir.y = 0;
+            npc.targetDir.normalize();
+        }
+    });
+}
+
+// --- 7. Main Loop ---
+
+function animate() {
+    requestAnimationFrame(animate);
+    if (!player || !player.mesh) return;
+
+    if (gameState.isDriving) {
+        updateCarPhysics();
+        updateCameraCar();
+    } else {
+        updatePlayerMovement();
+        updateCameraPlayer();
+        checkInteraction();
+    }
+
+    // Keep the shadow area centered on the player
+    const p = player.mesh.position;
+    sun.position.set(p.x + 100, 150, p.z + 50);
+    sun.target.position.set(p.x, 0, p.z);
+    sun.target.updateMatrixWorld();
+
+    updateNPCs();
+    updateBullets();
+    updateMission();
+    updateUI();
+
+    renderer.render(scene, camera);
+}
+
+function updatePlayerMovement() {
+    const moving = keys.w || keys.s || keys.a || keys.d;
+    const speed = moving ? (keys.shift ? PLAYER_RUN_SPEED : PLAYER_SPEED) : 0;
+
+    if (keys.w) player.mesh.translateZ(speed);
+    if (keys.s) player.mesh.translateZ(-speed);
+    if (keys.a) player.mesh.translateX(speed);
+    if (keys.d) player.mesh.translateX(-speed);
+
+    if (keys.space && player.onGround) {
+        player.velocity.y = 0.35;
+        player.onGround = false;
+    }
+
+    player.velocity.y -= 0.015;
+    player.mesh.position.y += player.velocity.y;
+
+    if (player.mesh.position.y <= 0) {
+        player.mesh.position.y = 0;
+        player.velocity.y = 0;
+        player.onGround = true;
+    }
+
+    checkBuildingCollisions(player.mesh, 0.5);
+}
+
+function updateCarPhysics() {
+    const car = gameState.currentCar;
+    const ACCEL = 0.02;
+    const FRICTION = 0.98;
+    const MAX_SPEED = 1.5;
+    const TURN_SPEED = 0.04;
+
+    if (keys.w) car.velocity += ACCEL;
+    if (keys.s) car.velocity -= ACCEL;
+    if (keys.space) car.velocity *= 0.9;
+
+    car.velocity *= FRICTION;
+    car.velocity = Math.max(-MAX_SPEED / 2, Math.min(MAX_SPEED, car.velocity));
+
+    if (Math.abs(car.velocity) > 0.01) {
+        if (keys.a) car.mesh.rotation.y += TURN_SPEED * Math.sign(car.velocity);
+        if (keys.d) car.mesh.rotation.y -= TURN_SPEED * Math.sign(car.velocity);
+    }
+
+    car.mesh.translateZ(car.velocity);
+    checkBuildingCollisions(car.mesh, 2.0, true);
+
+    // Keep the hidden player synced (position AND rotation, so the minimap turns with the car)
+    player.mesh.position.copy(car.mesh.position);
+    player.mesh.rotation.y = car.mesh.rotation.y;
+}
+
+function checkBuildingCollisions(mesh, radius, isCar = false) {
+    if (Math.abs(mesh.position.x) > CITY_SIZE) {
+        mesh.position.x = Math.sign(mesh.position.x) * CITY_SIZE;
+        if (isCar) gameState.currentCar.velocity = 0;
+    }
+    if (Math.abs(mesh.position.z) > CITY_SIZE) {
+        mesh.position.z = Math.sign(mesh.position.z) * CITY_SIZE;
+        if (isCar) gameState.currentCar.velocity = 0;
+    }
+
+    mesh.updateMatrixWorld();
+    const box = new THREE.Box3().setFromObject(mesh);
+    const center = new THREE.Vector3();
+    box.getCenter(center);
+
+    for (const b of gameState.buildings) {
+        if (!box.intersectsBox(b.collider)) continue;
+
+        const overlapX = Math.min(box.max.x, b.collider.max.x) - Math.max(box.min.x, b.collider.min.x);
+        const overlapZ = Math.min(box.max.z, b.collider.max.z) - Math.max(box.min.z, b.collider.min.z);
+
+        if (overlapX < overlapZ) {
+            mesh.position.x += center.x < b.position.x ? -overlapX : overlapX;
+        } else {
+            mesh.position.z += center.z < b.position.z ? -overlapZ : overlapZ;
+        }
+
+        if (isCar) gameState.currentCar.velocity *= -0.5;
+    }
+}
+
+function updateCameraPlayer() {
+    const offset = new THREE.Vector3(0, 3 + cameraVertical * 5, -5 - cameraVertical * 2);
+    offset.applyAxisAngle(UP, player.mesh.rotation.y);
+    camera.position.copy(player.mesh.position).add(offset);
+
+    // Look at a point ahead of the player so the crosshair lines up with where bullets fly
+    const fwd = new THREE.Vector3(0, 0, 1).applyAxisAngle(UP, player.mesh.rotation.y);
+    const target = player.mesh.position.clone().addScaledVector(fwd, 15);
+    target.y += 1.5;
+    camera.lookAt(target);
+}
+
+function updateCameraCar() {
+    const car = gameState.currentCar;
+    const idealOffset = new THREE.Vector3(0, 5, -10).applyAxisAngle(UP, car.mesh.rotation.y);
+    const idealPos = new THREE.Vector3().copy(car.mesh.position).add(idealOffset);
+    camera.position.lerp(idealPos, 0.1);
+    camera.lookAt(car.mesh.position);
+}
+
+function updateBullets() {
+    for (let i = gameState.bullets.length - 1; i >= 0; i--) {
+        const b = gameState.bullets[i];
+        b.position.add(b.userData.velocity);
+        b.userData.life--;
+
+        let hit = b.position.y < 0;
+
+        // Bullets stop at buildings
+        if (!hit) {
+            for (const bld of gameState.buildings) {
+                if (bld.collider.containsPoint(b.position)) { hit = true; break; }
+            }
+        }
+
+        gameState.npcs.forEach(npc => {
+            if (hit) return;
+            if (npc.state !== 'dead' && b.position.distanceTo(npc.mesh.position) < 1) {
+                npc.state = 'dead';
+                npc.mesh.rotation.x = -Math.PI / 2;
+                npc.mesh.position.y = 0.3;
+                npc.mesh.material.color.setHex(0x550000);
+
+                gameState.wantedLevel = Math.min(5, gameState.wantedLevel + 1);
+                updateWantedStars();
+                gameState.money += Math.floor(Math.random() * 50) + 10;
+                hit = true;
+            }
+        });
+
+        if (hit || b.userData.life <= 0) {
+            scene.remove(b);
+            gameState.bullets.splice(i, 1);
+        }
+    }
+}
+
+const NPC_RADIUS = 0.6;
+
+// True if a circle of radius r at (x, z) overlaps any building footprint
+function blockedByBuilding(x, z, r = NPC_RADIUS) {
+    for (const b of gameState.buildings) {
+        const c = b.collider;
+        if (x > c.min.x - r && x < c.max.x + r && z > c.min.z - r && z < c.max.z + r) return true;
+    }
+    return false;
+}
+
+function updateNPCs() {
+    gameState.npcs.forEach(npc => {
+        if (npc.state === 'dead') return;
+
+        const pos = npc.mesh.position;
+        const dir = npc.targetDir;
+
+        // Move one axis at a time so NPCs bounce off walls instead of clipping into them
+        const nx = pos.x + dir.x * npc.speed;
+        if (blockedByBuilding(nx, pos.z)) dir.x *= -1; else pos.x = nx;
+
+        const nz = pos.z + dir.z * npc.speed;
+        if (blockedByBuilding(pos.x, nz)) dir.z *= -1; else pos.z = nz;
+
+        // Map edges
+        if (Math.abs(pos.x) > CITY_SIZE) { pos.x = Math.sign(pos.x) * CITY_SIZE; dir.x *= -1; }
+        if (Math.abs(pos.z) > CITY_SIZE) { pos.z = Math.sign(pos.z) * CITY_SIZE; dir.z *= -1; }
+
+        npc.mesh.rotation.y = Math.atan2(dir.x, dir.z);
+
+        if (npc.state === 'flee') {
+            npc.fleeTimer--;
+            if (npc.fleeTimer <= 0) { npc.state = 'walk'; npc.speed = npc.baseSpeed; }
+        } else {
+            npc.changeDirTimer++;
+            if (npc.changeDirTimer > 100) {
+                npc.changeDirTimer = 0;
+                dir.set(Math.random() - 0.5, 0, Math.random() - 0.5).normalize();
+            }
+        }
+    });
+}
+
+function checkInteraction() {
+    let nearCar = false;
+    gameState.cars.forEach(car => {
+        if (player.mesh.position.distanceTo(car.mesh.position) < 5) nearCar = true;
+    });
+    document.getElementById('interaction-prompt').style.display = nearCar ? 'block' : 'none';
+}
+
+// --- 8. Missions & UI ---
+
+function generateNewMission() {
+    const p = randomStreetPoint(CITY_SIZE * 0.7);
+
+    if (gameState.mission && gameState.mission.marker) scene.remove(gameState.mission.marker);
+
+    const marker = new THREE.Mesh(
+        new THREE.CylinderGeometry(1, 1, 10, 16),
+        new THREE.MeshBasicMaterial({ color: 0xffff00, transparent: true, opacity: 0.5 })
+    );
+    marker.position.set(p.x, 5, p.z);
+    scene.add(marker);
+
+    gameState.mission = { x: p.x, z: p.z, marker, active: true, text: "Go to the Yellow Marker" };
+    showMissionText(gameState.mission.text);
+}
+
+function updateMission() {
+    if (!gameState.mission || !gameState.mission.active) return;
+
+    gameState.mission.marker.rotation.y += 0.02;
+
+    const dist = player.mesh.position.distanceTo(
+        new THREE.Vector3(gameState.mission.x, player.mesh.position.y, gameState.mission.z)
+    );
+
+    if (dist < 5) {
+        gameState.money += 500;
+        gameState.health = Math.min(100, gameState.health + 20);
+        if (gameState.wantedLevel > 0) gameState.wantedLevel--;
+        updateWantedStars();
+
+        showMissionText("Mission Passed! +$500");
+
+        scene.remove(gameState.mission.marker);
+        gameState.mission.active = false;
+        setTimeout(generateNewMission, 3000);
+    }
+}
+
+function showMissionText(txt) {
+    const el = document.getElementById('mission-text');
+    el.innerText = txt;
+    el.style.opacity = 1;
+    setTimeout(() => { el.style.opacity = 0; }, 4000);
+}
+
+function updateWantedStars() {
+    for (let i = 1; i <= 5; i++) {
+        const el = document.getElementById('star' + i);
+        if (i <= gameState.wantedLevel) el.classList.add('active');
+        else el.classList.remove('active');
+    }
+}
+
+function updateUI() {
+    document.getElementById('money-disp').innerText = "$" + gameState.money;
+    document.getElementById('health-disp').innerText = "HP: " + gameState.health;
+    drawMinimap();
+}
+
+const MM_SIZE = 300; // internal resolution (sharper than the old 150px canvas)
+const mmCanvas = document.getElementById('minimap');
+mmCanvas.width = MM_SIZE;
+mmCanvas.height = MM_SIZE;
+const ctx = mmCanvas.getContext('2d');
+const mmBox = document.getElementById('minimap-container');
+mmBox.style.width = mmBox.style.height = '180px';
+
+function drawMinimap() {
+    const c = MM_SIZE / 2;
+    ctx.clearRect(0, 0, MM_SIZE, MM_SIZE);
+    ctx.fillStyle = '#3a3f44'; // roads
+    ctx.fillRect(0, 0, MM_SIZE, MM_SIZE);
+    if (!player || !player.mesh) return;
+
+    const range = gameState.isDriving ? 120 : 70; // world units from center to edge (zooms out in a car)
+    const scale = c / range;
+    const px = player.mesh.position.x;
+    const pz = player.mesh.position.z;
+    const rot = player.mesh.rotation.y;
+
+    // World -> minimap pixel (matches the canvas transform used for buildings below)
+    const toMap = (wx, wz) => {
+        const a = -(wx - px) * scale;
+        const b = -(wz - pz) * scale;
+        return {
+            x: c + a * Math.cos(rot) - b * Math.sin(rot),
+            y: c + a * Math.sin(rot) + b * Math.cos(rot)
+        };
+    };
+
+    // Buildings + sidewalks (only the ones near you)
+    ctx.save();
+    ctx.translate(c, c);
+    ctx.rotate(rot);
+    ctx.scale(-scale, -scale);
+    ctx.translate(-px, -pz);
+    const cull = range + 20;
+    for (const b of gameState.buildings) {
+        if (Math.abs(b.position.x - px) > cull || Math.abs(b.position.z - pz) > cull) continue;
+        ctx.fillStyle = '#6b747a';
+        ctx.fillRect(b.position.x - 11, b.position.z - 11, 22, 22);
+        ctx.fillStyle = '#9aa5ad';
+        ctx.fillRect(b.position.x - 10, b.position.z - 10, 20, 20);
+    }
+    ctx.restore();
+
+    // Icons stay upright and the same size
+    const dot = (wx, wz, r, color) => {
+        const p = toMap(wx, wz);
+        if (Math.hypot(p.x - c, p.y - c) > c - r) return;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fill();
+    };
+
+    gameState.cars.forEach(car => {
+        if (car !== gameState.currentCar) dot(car.mesh.position.x, car.mesh.position.z, 4, '#3498db');
+    });
+    gameState.npcs.forEach(n => {
+        if (n.state !== 'dead') dot(n.mesh.position.x, n.mesh.position.z, 2.5, n.state === 'flee' ? '#ff9f43' : '#e74c3c');
+    });
+
+    // Mission marker: a pulsing ring when on the map, an arrow on the edge when it's off the map
+    const m = gameState.mission;
+    if (m && m.active) {
+        const p = toMap(m.x, m.z);
+        const dx = p.x - c, dy = p.y - c;
+        if (Math.hypot(dx, dy) < c - 12) {
+            ctx.strokeStyle = '#f1c40f';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 8 + 2 * Math.sin(Date.now() / 200), 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.fillStyle = '#f1c40f';
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+            ctx.fill();
+        } else {
+            const ang = Math.atan2(dy, dx);
+            ctx.save();
+            ctx.translate(c + Math.cos(ang) * (c - 14), c + Math.sin(ang) * (c - 14));
+            ctx.rotate(ang);
+            ctx.fillStyle = '#f1c40f';
+            ctx.beginPath();
+            ctx.moveTo(10, 0);
+            ctx.lineTo(-7, -8);
+            ctx.lineTo(-7, 8);
+            ctx.fill();
+            ctx.restore();
+        }
+    }
+
+    // North marker (world +Z)
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('N', c + Math.sin(rot) * (c - 12), c - Math.cos(rot) * (c - 12));
+
+    // Player arrow (fixed in the center, pointing up)
+    ctx.fillStyle = 'white';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(c, c - 11);
+    ctx.lineTo(c - 8, c + 8);
+    ctx.lineTo(c, c + 4);
+    ctx.lineTo(c + 8, c + 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+}
+
+// --- Start ---
+// Called directly (not via window.onload) because CodePen runs your JS after the load event.
+init();
+
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+</script>
+</body>
+</html>
